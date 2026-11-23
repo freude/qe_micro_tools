@@ -73,6 +73,7 @@ print_nat = "qe_micro_tools.print_nat:main"
 print_ntyp = "qe_micro_tools.print_ntyp:main"
 print_species = "qe_micro_tools.print_species:main"
 make_boxes = "qe_micro_tools.make_boxes:main"
+procar_to_wannier = "qe_micro_tools.procar_to_wannier:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/qe_micro_tools"]
