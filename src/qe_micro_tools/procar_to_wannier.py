@@ -229,6 +229,8 @@ def main():
     ap.add_argument("emax", type=float, help="upper edge of frozen window (eV)")
     ap.add_argument("--efermi", type=float, default=0.0,
                     help="Fermi energy added to EMIN/EMAX (window given relative to E_F)")
+    ap.add_argument("--format", type=int, default=0,
+                    help="If 1 prints only num_wann")
     ap.add_argument("--threshold", type=float, default=0.25,
                     help="min occupancy ratio (weight / capacity) to select a shell/orbital")
     ap.add_argument("--mode", choices=["auto", "shell", "orbital"], default="auto",
@@ -250,7 +252,10 @@ def main():
                     help="use raw PROCAR weights instead of renormalising each band")
     ap.add_argument("--species", nargs="+",
                     help="element names for VASP-4 style POSCAR without element line")
+
     args = ap.parse_args()
+
+    flag = args.format
 
     elo, ehi = args.emin + args.efermi, args.emax + args.efermi
     if elo >= ehi:
@@ -350,85 +355,89 @@ def main():
 
     # ---- report (as Wannier90 comments) ------------------------------------------
     p = lambda s="": print(s)
-    p("! ---------------------------------------------------------------")
-    p("! Suggested Wannier90 setup (wannier_projections.py)")
-    p(f"! Frozen window : {elo:.4f} .. {ehi:.4f} eV  (EMIN/EMAX = "
-      f"{args.emin} .. {args.emax}, E_F shift = {args.efermi})")
-    p(f"! k-points      : {pr.nk}   spin channel: "
-      f"{'spinor (SOC)' if soc else args.spin}   mode: {args.mode}"
-      f"{'  (site-specific)' if site_specific else ''}")
-    p(f"! Bands in frozen window per k-point: min = {nmin}, max = {nmax}")
-    p(f"! Occupancy threshold: {args.threshold}   "
-      f"weights {'renormalised per band' if not args.no_normalize else 'raw'}")
-    p("!")
-    p("! Character inside the window (band-equivalents per k, per atom; ratio = weight/capacity)")
-    for si, (atoms, name) in enumerate(sites):
-        tag = (f"{name} (atom {atoms[0] + 1})" if site_specific
-               else f"{name} (x{len(atoms)})")
-        cells = []
-        for u in (u for u in units if u["site"] == si):
-            mark = "*" if u["sel"] else " "
-            cells.append(f"{u['label']}:{u['weight']:.2f}/{u['ratio']:.2f}{mark}")
-        p(f"!   {tag:<18s} " + "  ".join(cells))
-    p("!   (* = selected)")
-    near = [u for u in units if not u["sel"] and u["ratio"] >= 0.03]
-    if near:
-        p("! Below threshold but non-negligible: "
-          + ", ".join(f"{sites[u['site']][1]}:{u['label']} ({u['ratio']:.2f})"
-                      for u in near))
-        p("!   -> lower --threshold or use --include (e.g. --include "
-          f"{sites[near[0]['site']][1]}:{near[0]['label']}) to add them")
-    forced = [u for u in units if u["forced"] and u["ratio"] < args.threshold]
-    if forced:
-        p("! Forced by --include: "
-          + ", ".join(f"{sites[u['site']][1]}:{u['label']}" for u in forced))
-    added = [u for u in units if u["added"]]
-    if added:
+
+    if flag == 1:
+        p(f"NUM_WANN = {num_wann}")
+    else:
+        p("! ---------------------------------------------------------------")
+        p("! Suggested Wannier90 setup (wannier_projections.py)")
+        p(f"! Frozen window : {elo:.4f} .. {ehi:.4f} eV  (EMIN/EMAX = "
+          f"{args.emin} .. {args.emax}, E_F shift = {args.efermi})")
+        p(f"! k-points      : {pr.nk}   spin channel: "
+          f"{'spinor (SOC)' if soc else args.spin}   mode: {args.mode}"
+          f"{'  (site-specific)' if site_specific else ''}")
+        p(f"! Bands in frozen window per k-point: min = {nmin}, max = {nmax}")
+        p(f"! Occupancy threshold: {args.threshold}   "
+          f"weights {'renormalised per band' if not args.no_normalize else 'raw'}")
         p("!")
-        p("! NOTE: selection by threshold gave fewer than the max number of bands "
-          "in the window;")
-        p("!       these were added to reach num_wann >= %d: " % nmax
-          + ", ".join(f"{sites[u['site']][1]}:{u['label']}" for u in added))
-    p("!")
-    p(f"! Selected projections capture {100 * cover.mean():.1f}% of the band "
-      f"character in the window on average (min over k: {100 * cover.min():.1f}%)")
-    if num_wann > nmax:
-        p(f"! num_wann ({num_wann}) > max bands in window ({nmax}): "
-          "choose dis_win_min/max so num_bands >= num_wann and the")
-        p("! frozen window sits inside the outer window (disentanglement needed).")
-    elif num_wann == nmax and nmin == nmax:
-        p("! num_wann equals the constant number of bands in the window: "
-          "isolated group, no disentanglement needed.")
-    p("! ---------------------------------------------------------------")
-    p()
-    p(f"num_wann       = {num_wann}")
-    p(f"dis_froz_min   = {elo:.4f}")
-    p(f"dis_froz_max   = {ehi:.4f}")
-    if soc:
-        p("spinors        = .true.")
-    p()
-    p("begin projections")
-    for si, (atoms, name) in enumerate(sites):
-        if args.mode == "auto":
-            labs = []
-            for l in sorted(set(orb_l)):
-                us = [u for u in units if u["site"] == si and u["l"] == l]
-                sel = [u for u in us if u["sel"]]
-                if not sel:
-                    continue
-                labs.append(L_NAME[l] if len(sel) == len(us)
-                            else ";".join(u["label"] for u in sel))
-        else:
-            labs = [u["label"] for u in units if u["site"] == si and u["sel"]]
-        if not labs:
-            continue
-        if site_specific:
-            x = frac[atoms[0]]
-            site = f"f={x[0]:.8f},{x[1]:.8f},{x[2]:.8f}"
-        else:
-            site = name
-        p(f"{site}:{';'.join(labs)}")
-    p("end projections")
+        p("! Character inside the window (band-equivalents per k, per atom; ratio = weight/capacity)")
+        for si, (atoms, name) in enumerate(sites):
+            tag = (f"{name} (atom {atoms[0] + 1})" if site_specific
+                   else f"{name} (x{len(atoms)})")
+            cells = []
+            for u in (u for u in units if u["site"] == si):
+                mark = "*" if u["sel"] else " "
+                cells.append(f"{u['label']}:{u['weight']:.2f}/{u['ratio']:.2f}{mark}")
+            p(f"!   {tag:<18s} " + "  ".join(cells))
+        p("!   (* = selected)")
+        near = [u for u in units if not u["sel"] and u["ratio"] >= 0.03]
+        if near:
+            p("! Below threshold but non-negligible: "
+              + ", ".join(f"{sites[u['site']][1]}:{u['label']} ({u['ratio']:.2f})"
+                          for u in near))
+            p("!   -> lower --threshold or use --include (e.g. --include "
+              f"{sites[near[0]['site']][1]}:{near[0]['label']}) to add them")
+        forced = [u for u in units if u["forced"] and u["ratio"] < args.threshold]
+        if forced:
+            p("! Forced by --include: "
+              + ", ".join(f"{sites[u['site']][1]}:{u['label']}" for u in forced))
+        added = [u for u in units if u["added"]]
+        if added:
+            p("!")
+            p("! NOTE: selection by threshold gave fewer than the max number of bands "
+              "in the window;")
+            p("!       these were added to reach num_wann >= %d: " % nmax
+              + ", ".join(f"{sites[u['site']][1]}:{u['label']}" for u in added))
+        p("!")
+        p(f"! Selected projections capture {100 * cover.mean():.1f}% of the band "
+          f"character in the window on average (min over k: {100 * cover.min():.1f}%)")
+        if num_wann > nmax:
+            p(f"! num_wann ({num_wann}) > max bands in window ({nmax}): "
+              "choose dis_win_min/max so num_bands >= num_wann and the")
+            p("! frozen window sits inside the outer window (disentanglement needed).")
+        elif num_wann == nmax and nmin == nmax:
+            p("! num_wann equals the constant number of bands in the window: "
+              "isolated group, no disentanglement needed.")
+        p("! ---------------------------------------------------------------")
+        p()
+        p(f"num_wann       = {num_wann}")
+        p(f"dis_froz_min   = {elo:.4f}")
+        p(f"dis_froz_max   = {ehi:.4f}")
+        if soc:
+            p("spinors        = .true.")
+        p()
+        p("begin projections")
+        for si, (atoms, name) in enumerate(sites):
+            if args.mode == "auto":
+                labs = []
+                for l in sorted(set(orb_l)):
+                    us = [u for u in units if u["site"] == si and u["l"] == l]
+                    sel = [u for u in us if u["sel"]]
+                    if not sel:
+                        continue
+                    labs.append(L_NAME[l] if len(sel) == len(us)
+                                else ";".join(u["label"] for u in sel))
+            else:
+                labs = [u["label"] for u in units if u["site"] == si and u["sel"]]
+            if not labs:
+                continue
+            if site_specific:
+                x = frac[atoms[0]]
+                site = f"f={x[0]:.8f},{x[1]:.8f},{x[2]:.8f}"
+            else:
+                site = name
+            p(f"{site}:{';'.join(labs)}")
+        p("end projections")
 
 
 if __name__ == "__main__":
