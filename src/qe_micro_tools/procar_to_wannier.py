@@ -28,6 +28,19 @@ Usage
   # window of -2 .. +3 eV relative to E_F = 5.4321 eV
   python wannier_projections.py POSCAR PROCAR -2 3 --efermi 5.4321
 
+  # only Mo atoms, exactly 10 Wannier functions
+  python wannier_projections.py POSCAR PROCAR -2 3 --atoms Mo --num-wann 10
+
+  # only the upper half of a slab (fractional c >= 0.5), atoms 1-4 excluded
+  python wannier_projections.py POSCAR PROCAR -2 3 --region c 0.5 1 --exclude-atoms 1-4
+
+  # atoms within 3 Angstrom of a defect site
+  python wannier_projections.py POSCAR PROCAR -2 3 --sphere 1.2 0.0 20.1 3.0
+
+Selecting a subset of the atoms of a species switches to site-specific
+projections (f=x,y,z:...), since a species projection in Wannier90 applies to
+every atom of that species.
+
 Everything except the final .win-style block is printed as Wannier90 comments
 (lines starting with "!"), so the whole output can be pasted into a .win file.
 
@@ -107,7 +120,65 @@ def read_poscar(path, species_override=None):
     atom_species = []
     for n, c in zip(names, counts):
         atom_species += [n] * c
-    return atom_species, frac
+    return atom_species, frac, lat
+
+
+# --------------------------------------------------------------------------
+# Atom selection (species / indices / spatial region)
+# --------------------------------------------------------------------------
+def parse_atom_selector(tokens, atom_species):
+    """Species names and/or 1-based indices/ranges ('Mo', '3', '5-8') -> set of 0-based indices."""
+    natoms = len(atom_species)
+    lower = [a.lower() for a in atom_species]
+    out = set()
+    for tok in tokens:
+        for t in tok.split(","):
+            t = t.strip()
+            if not t:
+                continue
+            m = re.fullmatch(r"(\d+)(?:-(\d+))?", t)
+            if m:
+                i0 = int(m.group(1))
+                i1 = int(m.group(2) or i0)
+                if not 1 <= i0 <= i1 <= natoms:
+                    sys.exit(f"ERROR: atom range '{t}' outside 1..{natoms}")
+                out.update(range(i0 - 1, i1))
+            elif t.lower() in lower:
+                out.update(i for i, a in enumerate(lower) if a == t.lower())
+            else:
+                sys.exit(f"ERROR: '{t}' is neither an atom index/range nor a species "
+                         f"in the POSCAR ({', '.join(dict.fromkeys(atom_species))})")
+    return out
+
+
+def in_region(frac, lat, regions, spheres):
+    """Boolean mask of atoms satisfying ALL --region and --sphere conditions.
+
+    Fractional coordinates are wrapped into [0, 1) first; Cartesian ones are
+    computed from the wrapped fractional coordinates.  A fractional range with
+    MIN > MAX wraps around the cell boundary (e.g. c 0.9 0.1).
+    """
+    fw = frac % 1.0
+    cart = fw @ lat
+    mask = np.ones(len(frac), dtype=bool)
+    for axis, lo, hi in regions or []:
+        ax = axis.lower()
+        if ax in ("a", "b", "c"):
+            x = fw[:, "abc".index(ax)]
+            mask &= ((x >= lo) & (x <= hi)) if lo <= hi else ((x >= lo) | (x <= hi))
+        elif ax in ("x", "y", "z"):
+            x = cart[:, "xyz".index(ax)]
+            mask &= (x >= lo) & (x <= hi)
+        else:
+            sys.exit(f"ERROR: --region axis must be one of a,b,c (fractional) or "
+                     f"x,y,z (Cartesian, Angstrom), got '{axis}'")
+    if spheres:
+        shifts = np.array([[i, j, k] for i in (-1, 0, 1) for j in (-1, 0, 1)
+                           for k in (-1, 0, 1)]) @ lat
+        for x0, y0, z0, r in spheres:
+            d = cart[:, None, :] + shifts[None, :, :] - np.array([x0, y0, z0])
+            mask &= np.linalg.norm(d, axis=2).min(axis=1) <= r  # minimum image
+    return mask
 
 
 # --------------------------------------------------------------------------
@@ -241,6 +312,27 @@ def main():
     ap.add_argument("--include", nargs="+", metavar="SPECIES:SHELL",
                     help="force projections regardless of threshold, e.g. "
                          "--include S:p  (in --mode orbital use names like Mo:dz2)")
+    ap.add_argument("--atoms", nargs="+", metavar="SEL",
+                    help="only consider these atoms: species names and/or 1-based "
+                         "indices/ranges, e.g. --atoms Mo  or  --atoms 1 3-5  or  --atoms Mo 6")
+    ap.add_argument("--exclude-atoms", nargs="+", metavar="SEL",
+                    help="never consider these atoms (same syntax as --atoms)")
+    ap.add_argument("--region", nargs=3, action="append", metavar=("AXIS", "MIN", "MAX"),
+                    help="only consider atoms with MIN <= coord <= MAX; AXIS a/b/c = "
+                         "fractional (MIN > MAX wraps around the cell), x/y/z = Cartesian "
+                         "Angstrom. Repeatable; all conditions must hold, e.g. "
+                         "--region c 0.5 1.0")
+    ap.add_argument("--sphere", nargs=4, type=float, action="append",
+                    metavar=("X", "Y", "Z", "R"),
+                    help="only consider atoms within R Angstrom (minimum image) of the "
+                         "Cartesian point X Y Z. Repeatable; combined with --region by AND")
+    ap.add_argument("--num-wann", type=int, metavar="N",
+                    help="target num_wann: after the threshold selection, add the "
+                         "strongest remaining or drop the weakest selected shells/"
+                         "orbitals (never --include ones) to get as close to N as possible")
+    ap.add_argument("--no-fill", action="store_true",
+                    help="do not add shells/orbitals automatically to reach the max "
+                         "number of bands in the frozen window (only warn)")
     ap.add_argument("--site-specific", action="store_true",
                     help="decide per atom and write f=x,y,z: projections "
                          "instead of per species")
@@ -261,8 +353,27 @@ def main():
     if elo >= ehi:
         sys.exit("ERROR: EMIN must be smaller than EMAX")
 
-    atom_species, frac = read_poscar(args.poscar, args.species)
+    atom_species, frac, lat = read_poscar(args.poscar, args.species)
     natoms = len(atom_species)
+
+    # ---- atoms to consider ------------------------------------------------------
+    regions = []
+    for axis, lo, hi in args.region or []:
+        try:
+            regions.append((axis, float(lo), float(hi)))
+        except ValueError:
+            sys.exit(f"ERROR: --region {axis} {lo} {hi}: MIN and MAX must be numbers")
+    allowed = in_region(frac, lat, regions, args.sphere)
+    if args.atoms:
+        sel = parse_atom_selector(args.atoms, atom_species)
+        allowed &= np.isin(np.arange(natoms), list(sel))
+    if args.exclude_atoms:
+        exc = parse_atom_selector(args.exclude_atoms, atom_species)
+        allowed &= ~np.isin(np.arange(natoms), list(exc))
+    allowed_idx = [i for i in range(natoms) if allowed[i]]
+    restricted = len(allowed_idx) < natoms
+    if not allowed_idx:
+        sys.exit("ERROR: no atoms left after --atoms/--exclude-atoms/--region/--sphere")
 
     pr = ProcarReader(args.procar, elo, ehi, 0 if args.spin == "up" else 1,
                       not args.no_normalize).run()
@@ -285,19 +396,28 @@ def main():
 
     # ---- sites: per species (default) or per atom -------------------------
     site_specific = args.site_specific
-    order = list(dict.fromkeys(atom_species))
+    notes = []
+    order = list(dict.fromkeys(atom_species[i] for i in allowed_idx))
     if not site_specific:
         # same name in separate POSCAR species blocks would be ambiguous
         blocks = [a for i, a in enumerate(atom_species)
                   if i == 0 or a != atom_species[i - 1]]
-        if len(blocks) != len(order):
-            print("! NOTE: same element appears in several POSCAR blocks -> "
-                  "switching to --site-specific")
+        if len(blocks) != len(dict.fromkeys(atom_species)):
+            notes.append("same element appears in several POSCAR blocks -> "
+                         "switching to --site-specific")
+            site_specific = True
+    if not site_specific:
+        # a species projection applies to ALL atoms of that species in Wannier90
+        partial = [sp for sp in order
+                   if any(a == sp and not allowed[i] for i, a in enumerate(atom_species))]
+        if partial:
+            notes.append("only some atoms of " + ", ".join(partial) + " are selected -> "
+                         "switching to --site-specific")
             site_specific = True
     if site_specific:
-        sites = [([i], atom_species[i]) for i in range(natoms)]
+        sites = [([i], atom_species[i]) for i in allowed_idx]
     else:
-        sites = [([i for i, a in enumerate(atom_species) if a == sp], sp)
+        sites = [([i for i in allowed_idx if atom_species[i] == sp], sp)
                  for sp in order]
 
     # ---- candidate units (shell or orbital per site) ------------------------
@@ -325,23 +445,38 @@ def main():
         return ks
     known = set().union(*(keys_of(u) for u in units))
     for s in sorted(inc - known):
-        print(f"! WARNING: --include {s} matches nothing (check species/shell name)",
-              file=sys.stderr)
+        print(f"! WARNING: --include {s} matches nothing (check species/shell name "
+              "and the atom selection)", file=sys.stderr)
     for u in units:
         u["forced"] = bool(keys_of(u) & inc)
         u["sel"] = u["ratio"] >= args.threshold or u["forced"]
         u["added"] = False
+        u["dropped"] = False
 
     num_wann = sum(u["size"] for u in units if u["sel"])
-    if num_wann < nmax:
+    if args.num_wann is not None:
+        target = args.num_wann
+    elif args.no_fill:
+        target = num_wann
+    else:
+        target = max(num_wann, nmax)
+    if num_wann < target:
         for u in sorted((u for u in units if not u["sel"]),
                         key=lambda u: -u["ratio"]):
-            if num_wann >= nmax:
+            if num_wann >= target:
                 break
             if u["ratio"] <= 0:
                 break
             u["sel"] = u["added"] = True
             num_wann += u["size"]
+    elif num_wann > target:
+        for u in sorted((u for u in units if u["sel"] and not u["forced"]),
+                        key=lambda u: u["ratio"]):
+            if num_wann - u["size"] >= target:
+                u["sel"], u["dropped"] = False, True
+                num_wann -= u["size"]
+            if num_wann == target:
+                break
 
     # ---- coverage of the selection ---------------------------------------------
     sel_k = np.zeros(pr.nk)
@@ -352,9 +487,14 @@ def main():
     tot_k = pr.Wk.sum(axis=(1, 2))
     ok = (pr.nin > 0) & (tot_k > 1e-8)
     cover = sel_k[ok] / tot_k[ok] if ok.any() else np.array([0.0])
+    on_allowed = (pr.Wk[:, allowed_idx, :].sum(axis=(1, 2))[ok] / tot_k[ok]
+                  if ok.any() else np.array([0.0]))
 
     # ---- report (as Wannier90 comments) ------------------------------------------
     p = lambda s="": print(s)
+    def unit_name(u):
+        atoms, name = sites[u["site"]]
+        return f"{name}{atoms[0] + 1 if site_specific else ''}:{u['label']}"
 
     if flag == 1:
         p(f"NUM_WANN = {num_wann}")
@@ -369,6 +509,13 @@ def main():
         p(f"! Bands in frozen window per k-point: min = {nmin}, max = {nmax}")
         p(f"! Occupancy threshold: {args.threshold}   "
           f"weights {'renormalised per band' if not args.no_normalize else 'raw'}")
+        if restricted:
+            p(f"! Atoms considered: {len(allowed_idx)} of {natoms} -> "
+              + ", ".join(f"{atom_species[i]}{i + 1}" for i in allowed_idx))
+            p(f"!   they carry {100 * on_allowed.mean():.1f}% of the band character in "
+              f"the window on average (min over k: {100 * on_allowed.min():.1f}%)")
+        for n in notes:
+            p(f"! NOTE: {n}")
         p("!")
         p("! Character inside the window (band-equivalents per k, per atom; ratio = weight/capacity)")
         for si, (atoms, name) in enumerate(sites):
@@ -383,21 +530,35 @@ def main():
         near = [u for u in units if not u["sel"] and u["ratio"] >= 0.03]
         if near:
             p("! Below threshold but non-negligible: "
-              + ", ".join(f"{sites[u['site']][1]}:{u['label']} ({u['ratio']:.2f})"
+              + ", ".join(f"{unit_name(u)} ({u['ratio']:.2f})"
                           for u in near))
             p("!   -> lower --threshold or use --include (e.g. --include "
               f"{sites[near[0]['site']][1]}:{near[0]['label']}) to add them")
         forced = [u for u in units if u["forced"] and u["ratio"] < args.threshold]
         if forced:
             p("! Forced by --include: "
-              + ", ".join(f"{sites[u['site']][1]}:{u['label']}" for u in forced))
+              + ", ".join(f"{unit_name(u)}" for u in forced))
         added = [u for u in units if u["added"]]
         if added:
             p("!")
-            p("! NOTE: selection by threshold gave fewer than the max number of bands "
-              "in the window;")
-            p("!       these were added to reach num_wann >= %d: " % nmax
-              + ", ".join(f"{sites[u['site']][1]}:{u['label']}" for u in added))
+            p("! NOTE: selection by threshold gave fewer than the %s;"
+              % ("requested --num-wann" if args.num_wann is not None
+                 else "max number of bands in the window"))
+            p("!       these were added to reach num_wann >= %d: " % target
+              + ", ".join(f"{unit_name(u)}" for u in added))
+        dropped = [u for u in units if u["dropped"]]
+        if dropped:
+            p("!")
+            p("! NOTE: these passed the threshold but were dropped to meet "
+              f"--num-wann {target}: "
+              + ", ".join(f"{unit_name(u)}" for u in dropped))
+        if args.num_wann is not None and num_wann != target:
+            p(f"! WARNING: could not hit --num-wann {target} exactly "
+              f"(shell/orbital sizes, --include or no character left); got {num_wann}")
+        if num_wann < nmax:
+            p(f"! WARNING: num_wann ({num_wann}) < max bands in the frozen window "
+              f"({nmax}); Wannier90 will refuse this.")
+            p("!          Narrow EMIN/EMAX, widen the atom selection or raise --num-wann.")
         p("!")
         p(f"! Selected projections capture {100 * cover.mean():.1f}% of the band "
           f"character in the window on average (min over k: {100 * cover.min():.1f}%)")
